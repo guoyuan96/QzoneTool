@@ -2,7 +2,11 @@
 <div class="app">
   <nav class="tabs">
     <button v-for="(t,i) in tabs" :key="t" :class="{active:tab===i}" @click="tab=i">{{ t }}</button>
+    <span style="margin-left:auto" class="muted">v{{ appVersion }}</span>
+    <button class="btn sm" :disabled="updateChecking" @click="checkUpdate">{{ updateChecking ? '检查中…' : '检查更新' }}</button>
+    <button v-if="updateUrl" class="btn sm" @click="openUpdateDownload">打开下载</button>
   </nav>
+  <p v-if="updateMsg" class="muted" style="margin:4px 0">{{ updateMsg }}</p>
   <div class="panel">
     <section v-if="tab===0" class="pad">
       <div class="row">
@@ -99,6 +103,18 @@
 </template>
 <script setup>
 import {ref,computed,nextTick,onMounted,onUnmounted} from 'vue'
+import { APP_VERSION, checkForUpdate } from './update-check.js'
+const appVersion = APP_VERSION
+const updateChecking = ref(false), updateMsg = ref(''), updateUrl = ref('')
+async function checkUpdate() {
+  if (updateChecking.value) return
+  updateChecking.value = true; updateMsg.value = '正在检查更新…'; updateUrl.value = ''
+  try { const r = await checkForUpdate('QzoneTool'); updateMsg.value = r.message; updateUrl.value = r.status === 'available' ? r.url : '' }
+  catch (e) { updateMsg.value = String(e?.message || e) }
+  finally { updateChecking.value = false }
+}
+function openUpdateDownload() { if (updateUrl.value) window.open(updateUrl.value, '_blank') }
+
 const tab=ref(0),qr=ref(''),qrOpen=ref(false),qrHint=ref(''),uin=ref('')
 // 扫码三阶段：waiting 等待扫码(倒计时关窗) / scanned 已扫码待确认(延长60秒) /
 // verifying 已确认拿cookie验证中(停倒计时、禁关窗，验证成功才关) / failed 验证失败(留窗看原因)

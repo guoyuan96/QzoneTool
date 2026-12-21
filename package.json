@@ -1,5 +1,5 @@
 {
-  "name": "qzone-downloader",
+  "name": "qzone-tool",
   "version": "1.0.0",
   "description": "QQ空间相册下载",
   "main": "main.js",
@@ -9,7 +9,8 @@
     "dev": "vite",
     "build": "vite build",
     "pack": "vite build && electron-builder",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "dist": "vite build && electron-builder --publish always"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
@@ -30,8 +31,12 @@
       "!release/**"
     ],
     "mac": {
-      "target": "dmg",
-      "icon": "build/icon.png"
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon.png",
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
     },
     "win": {
       "target": "nsis",
@@ -43,6 +48,17 @@
     "icon": "build/icon.png",
     "directories": {
       "output": "release"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "guoyuan96",
+        "repo": "QzoneTool",
+        "releaseType": "release"
+      }
+    ],
+    "dmg": {
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
     }
   }
 }

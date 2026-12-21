@@ -9,11 +9,11 @@ let lastAlbums=[],lastAlbumRaw=null,lastAlbumRawText='',lastFailed=[],currentLog
 const jar=new Map() // 同 Python http.cookiejar：按 域名|路径|名字 存，不按名字摊平覆盖
 const UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' // 与 login.py UA 逐字一致
 // 界面热更新（照 proxy-app/ClashData）：优先加载桌面源码目录的 renderer-dist
-// （~/Desktop/qzone-downloader/renderer-dist），改完界面只需把新构建的 renderer-dist
+// （~/Desktop/QzoneTool/renderer-dist），改完界面只需把新构建的 renderer-dist
 // 同步到桌面源码目录，App 监听到变化自动刷新，不用重新打包。
 // 外部文件比打包内旧时不用（避免拿旧界面盖新包）；主进程 main.js 改动仍需重新打包/重启，界面改动不用。
 // 路径可用环境变量 QZONE_RENDERER 覆盖（指向 index.html）。
-const extDist=process.env.QZONE_RENDERER||path.join(os.homedir(),'Desktop','qzone-downloader','renderer-dist','index.html')
+const extDist=process.env.QZONE_RENDERER||path.join(os.homedir(),'Desktop','QzoneTool','renderer-dist','index.html')
 const distFile=path.join(__dirname,'renderer-dist','index.html')
 const mtime=f=>{try{return fs.statSync(f).mtimeMs}catch{return 0}}
 function startHotReload(){
