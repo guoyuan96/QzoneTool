@@ -2,6 +2,7 @@
 <div class="app">
   <nav class="tabs">
     <button v-for="(t,i) in tabs" :key="t" :class="{active:tab===i}" @click="tab=i">{{ t }}</button>
+    <span v-if="uin" class="account-badge">已登录 QQ：{{ uin }}</span>
     <span style="margin-left:auto" class="muted">v{{ appVersion }}</span>
     <button class="btn sm" :disabled="updateChecking" @click="checkUpdate">{{ updateChecking ? '检查中…' : '检查更新' }}</button>
     <button v-if="updateUrl" class="btn sm" @click="openUpdateDownload">打开下载</button>
@@ -17,12 +18,22 @@
         <label>扫码倒计时（秒）：<input type="number" min="5" max="180" step="1" v-model.number="qrCountdownSec" @change="saveQrCountdown" class="conc"></label>
       </div>
       <p :style="{color:loginColor}">{{ loginStatus }}</p>
-      <p v-if="uin">QQ 号：{{ uin }}</p>
-      <p class="muted hint">登录成功后自动切换到相册页。</p>
+      <p v-if="uin" class="account-line">当前已登录账号 QQ：<strong>{{ uin }}</strong></p>
+      <div v-if="accounts.length" class="accounts">
+        <p class="accounts-title"><strong>已登录账号</strong><span class="muted">（点选直接进入相册列表，免扫码；过期会提示重新扫码）</span></p>
+        <div v-for="a in accounts" :key="a.uin" class="account-row" :class="{current:a.uin===uin}">
+          <span class="account-uin">QQ：{{ a.uin }}</span>
+          <span v-if="a.uin===uin" class="account-tag">当前账号</span>
+          <span v-else-if="expiredUins.includes(a.uin)" class="account-tag expired">已过期，需重新扫码</span>
+          <span class="muted account-time">{{ a.updatedAt ? '上次登录 '+formatAccountTime(a.updatedAt) : '' }}</span>
+          <button class="btn sm" :disabled="logging||downloading||selecting" @click="selectAccount(a.uin)">{{ selecting===a.uin ? '进入中…' : '进入相册' }}</button>
+        </div>
+      </div>
+      <p class="muted hint">扫码登录哪个 QQ，界面就显示哪个 QQ，并加入已登录账号列表；登录成功后自动切换到相册页。</p>
       <div class="login-trace">
-        <p class="login-trace-title"><strong>登录信息</strong><span class="muted">（二维码/请求/回调地址、cookie 名称、重要返回；cookie 值已脱敏）</span></p>
+        <p class="login-trace-title"><strong>登录信息</strong><span class="muted">（登录过程记录；登录凭证只显示名称、不显示真值）</span></p>
         <div ref="traceBox" class="log login-trace-box">
-          <div v-if="!loginTrace.length" class="muted">尚未登录，点击「开始扫码登录」后这里显示登录过程。</div>
+          <div v-if="!loginTrace.length" class="muted">未登录</div>
           <div v-for="(e,i) in loginTrace" :key="i" class="trace-line">
             <span class="trace-time">{{ e.time }}</span>
             <span :class="'trace-label trace-'+(e.kind||'info')">{{ e.label }}</span>
@@ -90,11 +101,11 @@
     </section>
   </div>
   <div v-if="qrOpen" class="modal-mask"><div class="qr-modal">
-    <img v-if="qr" :src="qr" width="280" alt="登录二维码"><p v-else>正在获取二维码...</p>
+    <img v-if="qr" :src="qr" class="qr-img" alt="登录二维码"><p v-else>正在获取二维码...</p>
     <p>请用手机 QQ 扫码登录</p>
     <p v-if="qrPhase==='waiting'">倒计时：{{ qrRemain }} 秒</p>
     <p v-else-if="qrPhase==='scanned'">已扫码，请在手机上确认（{{ qrRemain }} 秒内）</p>
-    <p v-else-if="qrPhase==='verifying'">已确认，正在获取 cookie 并验证登录，请勿关闭…</p>
+    <p v-else-if="qrPhase==='verifying'">已确认，正在完成登录，请勿关闭…</p>
     <p class="muted">{{ qrHint }}</p>
     <button class="btn" :disabled="qrPhase==='verifying'" @click="closeQr">{{ qrPhase==='verifying'?'验证中…':'关闭' }}</button>
   </div></div>
@@ -127,11 +138,14 @@ let qrTimer=null,loginSeq=0
 function saveQrCountdown(){qrCountdownSec.value=clampCountdown(qrCountdownSec.value)
   try{localStorage.setItem(QR_COUNTDOWN_KEY,String(qrCountdownSec.value))}catch{}}
 function clearQrTimer(){if(qrTimer){clearInterval(qrTimer);qrTimer=null}}
-const loginStatus=ref('尚未登录'),loginColor=ref('gray'),logging=ref(false)
+const loginStatus=ref('未登录'),loginColor=ref('gray'),logging=ref(false)
 const loginTrace=ref([]),traceBox=ref(null) // 登录信息框：主进程 login:trace 逐条推，自动滚到底
-function pushTrace(e){loginTrace.value.push(e)
+function pushTrace(e){const last=loginTrace.value[loginTrace.value.length-1]
+  if(last&&last.time===e.time&&last.label===e.label&&last.text===e.text&&(last.kind||'info')===(e.kind||'info'))return // 实时推送与恢复兜底同条只显示一次
+  loginTrace.value.push(e)
   nextTick(()=>{if(traceBox.value)traceBox.value.scrollTop=traceBox.value.scrollHeight})}
 const albums=ref([]),checked=ref([]),page=ref(0),allChecked=ref(false),modal=ref('')
+const accounts=ref([]),selecting=ref(''),expiredUins=ref([]) // 已登录账号列表（主进程只给 QQ 号，无 cookie）
 const rawAlbums=ref([]),rawJsonText=ref('')
 const concurrency=ref(12),saveDir=ref(''),percent=ref(0),progressText=ref(''),log=ref([]),failed=ref([]),downloading=ref(false)
 const tabs=computed(()=>['第一步：扫码登录','第二步：选择相册','第三步：下载',`失败项(${failed.value.length})`])
@@ -168,22 +182,34 @@ function applyAlbums(r){ // 表格与原数据同源：都来自这一次接口�
   rawJsonText.value=r&&!Array.isArray(r)
     ?(r.raw?JSON.stringify(r.raw,null,2):(r.rawText||''))
     :JSON.stringify(list,null,2)}
-async function restoreSession(){ // 启动/点登录先验 cookie，有效就不扫码
-  try{const r=await window.api.session()
-    if(!loginTrace.value.length&&r?.trace?.length)r.trace.forEach(pushTrace) // 监听未就绪时的兜底，正常走 login:trace 实时推
-    if(r?.ok){uin.value=String(r.uin).replace(/^0+(?=\d)/,'');applyAlbums(r)
-      loginStatus.value='已登录（cookie 有效，无需扫码）';loginColor.value='green';return true}
-  }catch{}
-  return false}
+const formatAccountTime=s=>{const d=new Date(s);return isNaN(d)?'':d.toLocaleString('zh-CN',{hour12:false})}
+async function loadAccounts(){try{accounts.value=await window.api.accounts?.()||[]}catch{accounts.value=[]}
+  if(!uin.value)loginStatus.value=accounts.value.length?'请选择已登录账号进入相册，或扫码登录新账号':'未登录'
+  if(!uin.value)loginColor.value='gray'}
+async function selectAccount(target){if(selecting.value||logging.value)return
+  selecting.value=target;loginTrace.value=[]
+  loginStatus.value=`正在进入 QQ ${target} 的相册…`;loginColor.value='orange'
+  try{const r=await window.api.selectAccount(target)
+    if(r?.trace?.length)r.trace.forEach(pushTrace)
+    if(r?.accounts)accounts.value=r.accounts
+    if(r?.ok){uin.value=String(r.uin).replace(/^0+(?=\d)/,'')
+      expiredUins.value=expiredUins.value.filter(x=>x!==uin.value)
+      applyAlbums(r);loginStatus.value=`已登录 QQ ${uin.value}（免扫码）`;loginColor.value='green';tab.value=1}
+    else if(r?.expired){uin.value=''
+      if(!expiredUins.value.includes(target))expiredUins.value.push(target)
+      loginStatus.value=`QQ ${target} 登录已过期，请重新扫码`;loginColor.value='orange'}
+    else{uin.value='';loginStatus.value=`QQ ${target} 进入失败，请重试或重新扫码`;loginColor.value='red'}
+  }catch{uin.value='';loginStatus.value=`QQ ${target} 进入失败，请重试或重新扫码`;loginColor.value='red'}
+  selecting.value=''}
 async function doLogout(){const r=await window.api.logout(JSON.parse(JSON.stringify(failed.value)))
   loginTrace.value=[]
   uin.value='';albums.value=[];rawAlbums.value=[];rawJsonText.value=''
   checked.value=[];allChecked.value=false;page.value=0;failed.value=[]
-  loginStatus.value=r?.logFile?`已退出登录，日志已追加到：${r.logFile}`:'已退出登录'
+  if(r?.accounts)accounts.value=r.accounts;else await loadAccounts()
+  loginStatus.value=r?.logFile?`已退出登录（账号保留在列表，点选免扫码进入），日志已追加到：${r.logFile}`:'已退出登录（账号保留在列表，点选免扫码进入）'
   loginColor.value='gray';tab.value=0}
 async function doLogin(){if(logging.value)return
-  loginTrace.value=[] // 每次登录重新记，旧过程不混进来
-  if(await restoreSession()){tab.value=1;return} // cookie 有效：不重复扫码
+  loginTrace.value=[] // 每次登录重新记，旧过程不混进来；点扫码就是扫码（免扫码走账号列表点选）
   saveQrCountdown();const sec=qrCountdownSec.value,seq=++loginSeq
   logging.value=true;qrOpen.value=true;qr.value='';qrHint.value='';qrPhase.value='waiting'
   loginStatus.value='正在获取二维码...';loginColor.value='orange'
@@ -197,7 +223,8 @@ async function doLogin(){if(logging.value)return
   clearQrTimer();logging.value=false
   if(r.ok){qrOpen.value=false;qrPhase.value='waiting' // 成功关闭：cookie 已拿到且验证通过才关窗
     uin.value=String(r.uin).replace(/^0+(?=\d)/,'')
-    loginStatus.value=r.reused?'已登录（cookie 有效，无需扫码）':'登录成功';loginColor.value='green'
+    loginStatus.value=`已登录 QQ ${uin.value}（已加入已登录账号列表，下次点选免扫码进入）`;loginColor.value='green'
+    expiredUins.value=expiredUins.value.filter(x=>x!==uin.value);await loadAccounts()
     applyAlbums(r);tab.value=1}
   else{uin.value=''
     if(r.raw||r.rawText)applyAlbums(r) // 验证失败也把接口原数据留下来可排查
@@ -249,13 +276,13 @@ onMounted(async()=>{
     if(v.phase==='scanned'&&qrPhase.value==='waiting'){qrPhase.value='scanned'
       startQrTimer(loginSeq,v.confirmSec||60)} // 已扫码：确认时间单独给，不被扫码倒计时关掉
     else if(v.phase==='verifying'){qrPhase.value='verifying';clearQrTimer()
-      qrHint.value='已确认，正在获取 cookie 并验证登录…'}}) // 已确认：停倒计时，验证成功才关窗
+      qrHint.value='已确认，正在完成登录…'}}) // 已确认：停倒计时，验证成功才关窗
   window.api.on('download:progress',p=>{percent.value=p.total?Math.round(p.done/p.total*100):0
     progressText.value=`已处理 ${p.done}/${p.total}，累计失败 ${p.failed} 张`})
   window.api.on('download:album-done',a=>{const line=
     `「${a.album}」完成：新下载 ${a.ok} 张，本地已有跳过 ${a.skip} 张，「${a.album}」失败 ${a.fail} 张，累计失败 ${a.cumulativeFailed} 张`
     log.value.push(line);progressText.value=line})
-  if(await restoreSession())tab.value=1})
+  await loadAccounts()}) // 打开先展示已登录账号列表，点选免扫码直接进相册
 </script>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f0f0f0;color:#111}
@@ -264,6 +291,12 @@ onMounted(async()=>{
 .tabs button.active{background:#f7f7f7;font-weight:600}
 .panel{background:#f7f7f7;border:1px solid #c8c8c8;min-height:560px}
 .pad{padding:16px}.pad-sm{padding:12px}.muted{color:gray}.hint{margin-top:20px}
+.account-badge{margin-left:12px;padding:4px 10px;border:1px solid #8fbf87;background:#e7f4e4;border-radius:999px;font-weight:600}
+.account-line{font-size:15px}.accounts{margin:14px 0;border:1px solid #c8c8c8;border-radius:8px;padding:10px 12px;background:#fff}
+.accounts-title{margin:0 0 8px}.account-row{display:flex;align-items:center;gap:10px;padding:8px 6px;border-top:1px solid #e2e2e2}
+.account-row.current{background:#eef7ec}.account-uin{font-weight:700;font-size:15px}.account-time{margin-left:auto;font-size:12px}
+.account-tag{padding:2px 8px;border-radius:999px;background:#e7f4e4;border:1px solid #8fbf87;font-size:12px}
+.account-tag.expired{background:#fff3e0;border-color:#e0a458}
 .btn{border:1px solid #b5b5b5;background:linear-gradient(#fdfdfd,#e8e8e8);border-radius:6px;padding:7px 16px;cursor:pointer;font-size:14px;color:#111}
 .btn:hover{background:linear-gradient(#fff,#dedede)}.btn:disabled{opacity:.45;cursor:not-allowed}
 .btn.sm{padding:4px 12px;margin-right:8px}button:focus,input:focus{outline:none}
@@ -299,4 +332,6 @@ th{background:#ececec;font-weight:600}.center{text-align:center}
 .modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.3);display:flex;align-items:center;justify-content:center}
 .modal,.qr-modal{background:#f7f7f7;border-radius:10px;padding:24px 32px;text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.25);white-space:pre-wrap}
 .qr-modal{width:340px}
+/* 二维码是腾讯 ptqrshow 返回的 PNG 原图，原始尺寸较小；按原始尺寸显示不放大拉伸，pixelated 防插值模糊 */
+.qr-img{width:auto;height:auto;image-rendering:pixelated}
 </style>

@@ -4,6 +4,21 @@
 const {app,BrowserWindow,ipcMain,dialog,net,session}=require('electron')
 const path=require('path'),fs=require('fs'),https=require('https'),http=require('http'),os=require('os')
 let win,cookies={},uin='',loginGen=0
+// 数据目录统一（2026-12-21）：Application Support/QzoneTool/。旧默认 userData=qzone-tool
+// （package name）是改名前残留；一次性迁移 session/日志索引/logs，旧目录保留备份，marker 防复活。
+// appId 不改。session 含 cookie，迁移复制保持 0600，绝不打印内容。
+const DATA_DIR_NAME='QzoneTool'
+function dataDir(){return path.join(app.getPath('appData'),DATA_DIR_NAME)}
+function migrateDataDir(){const dir=dataDir(),marker=path.join(dir,'.data-dir-migrated.json')
+ try{fs.mkdirSync(path.join(dir,'logs'),{recursive:true})}catch{}
+ try{app.setPath('userData',dir)}catch{}
+ if(fs.existsSync(marker))return
+ for(const name of ['qzone-tool','qzone-downloader','QQ空间相册下载']){const old=path.join(app.getPath('appData'),name)
+  for(const f of ['qzone-session.json','qzone-log-index.json']){try{const dst=path.join(dir,f);if(!fs.existsSync(dst)&&fs.existsSync(path.join(old,f))){fs.copyFileSync(path.join(old,f),dst);fs.chmodSync(dst,0o600)}}catch{}}
+  try{for(const f of fs.readdirSync(path.join(old,'logs'))){const dst=path.join(dir,'logs',f);if(!fs.existsSync(dst))fs.copyFileSync(path.join(old,'logs',f),dst)}}catch{}
+  try{const src=path.join(old,'Local Storage'),dst=path.join(dir,'Local Storage');if(fs.existsSync(src)&&!fs.existsSync(dst))fs.cpSync(src,dst,{recursive:true})}catch{}}
+ try{fs.writeFileSync(marker,JSON.stringify({migratedAt:new Date().toISOString()}))}catch{}}
+migrateDataDir()
 // 退出登录写 .log 用：本次登录的相册/原数据/失败列表在主进程留一份，退出时与登录信息一起追加进日志
 let lastAlbums=[],lastAlbumRaw=null,lastAlbumRawText='',lastFailed=[],currentLogFile='',tracedLogFile=''
 const jar=new Map() // 同 Python http.cookiejar：按 域名|路径|名字 存，不按名字摊平覆盖
@@ -34,15 +49,35 @@ function createWindow(){if(win&&!win.isDestroyed()){if(win.isMinimized())win.res
  w.loadFile(curDist);return w}
 // QQ 号 cookie 是 o+十位补零（如 o0123456789），去掉 o 和前导零才是真实号码（九位就九位，不补零）
 const normalizeUin=v=>String(v||'').trim().replace(/^o/i,'').replace(/^0+(?=\d)/,'')
-const sessionFile=()=>path.join(app.getPath('userData'),'qzone-session.json')
-function saveSession(){try{fs.mkdirSync(path.dirname(sessionFile()),{recursive:true})
- fs.writeFileSync(sessionFile(),JSON.stringify({uin,cookies}),{mode:0o600})}catch{}}
-function loadSession(){try{const s=JSON.parse(fs.readFileSync(sessionFile(),'utf8'))
- if(s&&s.uin&&s.cookies&&(s.cookies.p_skey||s.cookies.skey)){uin=normalizeUin(s.uin);cookies=s.cookies
-  jar.clear();for(const[k,v]of Object.entries(cookies))jar.set('qzone.qq.com|/|'+k,{name:k,value:v,domain:'qzone.qq.com',hostOnly:false,path:'/'})}}catch{}}
-function clearSession(){cookies={};jar.clear();uin=''
- lastAlbums=[];lastAlbumRaw=null;lastAlbumRawText='';lastFailed=[];currentLogFile='';tracedLogFile=''
- try{fs.unlinkSync(sessionFile())}catch{}}
+const sessionFile=()=>path.join(dataDir(),'qzone-session.json')
+// 已登录账号列表（2026-12-21 用户要求）：qzone-session.json 存多个账号
+// {currentUin,accounts:[{uin,cookies,updatedAt}]}，权限600；兼容旧单账号 {uin,cookies}。
+// 界面只拿到账号 QQ 号/更新时间，cookie 真值绝不发渲染层。退出/关 App 不删，
+// 只有某账号 cookie 过期验证失败才提示重新扫码，扫码成功覆盖更新该账号。
+let savedAccounts=[],currentUin=''
+function validCookies(c){return !!(c&&(c.p_skey||c.skey))}
+function readAccountsFile(){try{const s=JSON.parse(fs.readFileSync(sessionFile(),'utf8'))
+  if(s&&Array.isArray(s.accounts))return{currentUin:normalizeUin(s.currentUin||''),accounts:s.accounts.filter(a=>a&&normalizeUin(a.uin)&&validCookies(a.cookies)).map(a=>({uin:normalizeUin(a.uin),cookies:a.cookies,updatedAt:a.updatedAt||''}))}
+  if(s&&s.uin&&validCookies(s.cookies))return{currentUin:normalizeUin(s.uin),accounts:[{uin:normalizeUin(s.uin),cookies:s.cookies,updatedAt:s.updatedAt||''}]}
+ }catch{}return{currentUin:'',accounts:[]}}
+function writeAccountsFile(){try{fs.mkdirSync(path.dirname(sessionFile()),{recursive:true})
+ fs.writeFileSync(sessionFile(),JSON.stringify({currentUin,accounts:savedAccounts}),{mode:0o600});fs.chmodSync(sessionFile(),0o600)}catch{}} // 0600=只有本机当前用户能读写；mode 对已存在文件不生效，故再 chmod
+function saveSession(){if(!uin||!validCookies(cookies))return
+ const now=new Date().toISOString(),i=savedAccounts.findIndex(a=>a.uin===uin)
+ const rec={uin,cookies:{...cookies},updatedAt:now}
+ if(i>=0)savedAccounts[i]=rec;else savedAccounts.push(rec)
+ currentUin=uin;writeAccountsFile()}
+function applyAccount(a){uin=a.uin;cookies={...a.cookies};jar.clear()
+ for(const[k,v]of Object.entries(cookies))jar.set('qzone.qq.com|/|'+k,{name:k,value:v,domain:'qzone.qq.com',hostOnly:false,path:'/'})}
+function loadSession(){const s=readAccountsFile();savedAccounts=s.accounts;currentUin=s.currentUin
+ const cur=savedAccounts.find(a=>a.uin===currentUin)||savedAccounts[0]
+ if(cur){currentUin=cur.uin;applyAccount(cur)}} // 只载入内存待选，不自动进相册；界面列表点选后验证进入
+function listAccounts(){return savedAccounts.map(a=>({uin:a.uin,updatedAt:a.updatedAt,current:a.uin===currentUin}))}
+// 只清内存里的当前登录态，绝不删 qzone-session.json：用户明确要求点「退出登录」/关 App
+// 都保留登录会话（权限600），下次打开验证有效就免扫码；只有 cookie 过期验证失败才提示
+// 重新扫码，扫码成功后 saveSession() 覆盖更新该文件。
+function clearRuntimeSession(){cookies={};jar.clear();uin=''
+ lastAlbums=[];lastAlbumRaw=null;lastAlbumRawText='';lastFailed=[];currentLogFile='';tracedLogFile=''}
 app.whenReady().then(()=>{loadSession();createWindow();startHotReload()})
 // macOS 点 X 只关窗口不退出 App，点 Dock 图标 activate 重开窗口；真正退出走 Cmd+Q/右键退出
 app.on('before-quit',()=>{quitting=true})
@@ -64,8 +99,8 @@ function trace(label,text,kind='info'){const e={time:new Date().toLocaleTimeStri
 // 用 appendFileSync（追加 open 'a'）往后写，绝不覆盖。cookie 值脱敏，只记名称/域名/路径/长度。
 const pad2=n=>String(n).padStart(2,'0')
 const timestamp=(d=new Date())=>`${d.getFullYear()}${pad2(d.getMonth()+1)}${pad2(d.getDate())}${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`
-const logDir=()=>path.join(app.getPath('userData'),'logs')
-const logIndexFile=()=>path.join(app.getPath('userData'),'qzone-log-index.json')
+const logDir=()=>path.join(dataDir(),'logs')
+const logIndexFile=()=>path.join(dataDir(),'qzone-log-index.json')
 function ensureLogFile(){if(!uin)return''
  if(currentLogFile&&path.basename(currentLogFile).startsWith(uin+'_'))return currentLogFile
  let index={};try{index=JSON.parse(fs.readFileSync(logIndexFile(),'utf8'))||{}}catch{}
@@ -132,7 +167,7 @@ async function writeLogoutLog(failedFromRenderer){if(!uin)return''
   if(f.url)lines.push(`   地址：${f.url}`)})
  lines.push('')
  try{fs.mkdirSync(path.dirname(file),{recursive:true})
-  fs.appendFileSync(file,lines.join('\n'),'utf8') // 追加写入：重复登录往同一文件后加，不覆盖旧日志
+  fs.appendFileSync(file,lines.join('\n'),{encoding:'utf8',mode:0o600});try{fs.chmodSync(file,0o600)}catch{} // 日志只追加、退出登录不删；含 QQ号/IP/相册数据，同样 0600
   return file}catch{return ''}}
 const hash33=s=>{let e=0;for(const c of s)e+=(e<<5)+c.charCodeAt(0);return 2147483647&e}
 const gtk=()=>{const s=cookies.p_skey||cookies.skey||'';let h=5381;for(const c of s)h+=(h<<5)+c.charCodeAt(0);return h&0x7fffffff}
@@ -183,11 +218,8 @@ function get(url,headers={},redirects=10,mode='jar'){return new Promise((res,rej
  req.setTimeout(30000,()=>req.destroy(new Error('请求超时（30秒）')));req.on('error',rej)})}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms))
 async function login(_e,timeoutSec){
- loginTrace=[];trace('开始登录','先检查已保存 cookie，有效则不扫码')
- const existing=await checkSession() // cookie 有效期内直接复用，不重复扫码
- if(existing.ok){trace('登录成功',`复用已保存 cookie，QQ号 ${uin}，相册 ${existing.albums.length} 个`,'ok')
-  return{ok:true,uin,reused:true,albums:existing.albums,raw:existing.raw,rawText:existing.rawText,trace:[...loginTrace]}}
- const gen=++loginGen;clearSession()
+ loginTrace=[];trace('开始登录','扫码登录：扫哪个 QQ 就登录哪个 QQ，成功后加入已登录账号列表（已保存账号可在列表点选免扫码进入）')
+ const gen=++loginGen;clearRuntimeSession() // 只清内存准备扫码，已保存账号列表保留，扫码成功才更新对应账号
  // 与渲染层倒计时同一秒数（默认10，钳制5-180）：主进程 deadline 兜底停轮询，不只靠渲染层定时器
  const sec=Math.min(180,Math.max(5,Math.round(Number(timeoutSec))||10))
  // deadline 只管「等待扫码」阶段。已扫码待确认时延长，确认后进入验证阶段不再受它限制，
@@ -206,6 +238,8 @@ async function login(_e,timeoutSec){
     trace('二维码返回','未拿到 qrsig 或图片不是 PNG，获取失败','error')
     return{ok:false,closeReason:'verify-failed',reason:'获取登录二维码失败，请检查网络后重试',trace:[...loginTrace]}}
   if(gen!==loginGen||Date.now()>=deadline)break
+  const qrW=qr.body.length>=24?qr.body.readUInt32BE(16):0,qrH=qr.body.length>=24?qr.body.readUInt32BE(20):0
+  trace('二维码图片',`腾讯返回 PNG 原始尺寸 ${qrW}×${qrH}，界面按原始尺寸显示、不放大拉伸`,'info')
   emit('login:qr','data:image/png;base64,'+qr.body.toString('base64'))
   const token=hash33(cookies.qrsig||'')
   let pollTraced=false,lastCode=''
@@ -228,7 +262,7 @@ async function login(_e,timeoutSec){
      // 手机已确认：先通知渲染层停倒计时、窗口保持打开进入验证阶段，
      // 等拿到 cookie 并验证成功后才由渲染层关窗。确认≠登录成功，不能此时关窗/cancel
      emit('login:phase',{phase:'verifying'})
-     emit('login:status','已确认，正在获取 cookie 并验证登录…')
+     emit('login:status','已确认，正在完成登录…')
      // code 0 只代表手机确认了，不等于拿到 cookie。必须走 check_sig 拿 p_skey/uin，
      // 再用相册接口验证 code===0，三步都过才算登录成功，否则是假成功
      const sig=text.match(/ptuiCB\('0','0','([^']+)'/)
@@ -238,7 +272,7 @@ async function login(_e,timeoutSec){
        try{await get(sig[1])}catch(e){
          const reason='扫码已确认，但获取 cookie 失败（'+(e&&e.message||e)+'），登录失败，请重新扫码'
          trace('回调返回',reason,'error')
-         clearSession();return{ok:false,closeReason:'verify-failed',reason,trace:[...loginTrace]}}}
+         clearRuntimeSession();return{ok:false,closeReason:'verify-failed',reason,trace:[...loginTrace]}}}
      else trace('回调地址','扫码返回里没有 check_sig 回调地址','error')
      trace('cookie',cookieNamesText(),'cookie')
      uin=normalizeUin(cookies.uin||cookies.pt2gguin||sigUin)
@@ -246,7 +280,7 @@ async function login(_e,timeoutSec){
      if(!uin||!(cookies.p_skey||cookies.skey)){
        const reason='扫码已确认，但未拿到登录 cookie（uin/p_skey 缺失），登录失败，请重新扫码'
        trace('登录失败',reason,'error')
-       clearSession();return{ok:false,closeReason:'verify-failed',reason,trace:[...loginTrace]}}
+       clearRuntimeSession();return{ok:false,closeReason:'verify-failed',reason,trace:[...loginTrace]}}
      // 不访问 user.qzone 首页：Python 版没这一步，多余请求可能改写/清掉刚拿到的 cookie
      let verify
      try{verify=await fetchAlbums()}catch(e){verify={ok:false,code:null,raw:null,rawText:String(e&&e.message||e)}}
@@ -255,10 +289,10 @@ async function login(_e,timeoutSec){
      if(!verify.ok){
        const reason=`扫码已确认，但相册接口验证未登录（code=${verify.code}，已拿到cookie：${Object.keys(cookies).join(',')}），登录失败，请重新扫码`
        const raw=verify.raw,rawText=verify.rawText
-       trace('登录失败',reason,'error');clearSession()
+       trace('登录失败',reason,'error');clearRuntimeSession()
        return{ok:false,closeReason:'verify-failed',reason,code:verify.code,albums:[],raw,rawText,trace:[...loginTrace]}}
      saveSession();ensureLogFile()
-     trace('登录成功',`QQ号 ${uin}，相册 ${verify.albums.length} 个，cookie 已保存`,'ok')
+     trace('登录成功',`已登录 QQ号 ${uin}，相册 ${verify.albums.length} 个。该账号已加入已登录账号列表（${sessionFile()}，权限600；退出登录/关 App 都保留，下次在列表点选免扫码进入；过期才需重新扫码更新）`,'ok')
      return{ok:true,closeReason:'success',uin,albums:verify.albums,raw:verify.raw,rawText:verify.rawText,trace:[...loginTrace]}}
    await sleep(Math.max(0,Math.min(2000,deadline-Date.now())))}} // 不睡过 deadline，超时立即停轮询
  // 三种关闭分清：manual=用户手动关窗 cancel；timeout=等待扫码/确认超时；success/verify-failed 见上
@@ -300,20 +334,34 @@ async function fetchAlbums(){
  lastAlbumRaw=data;lastAlbumRawText=rawText;if(ok)lastAlbums=albums // 留存供退出登录写 .log
  trace('相册接口返回',`code=${data?data.code:'解析失败'}${ok?`，相册 ${albums.length} 个`:data&&data.message?`，${data.message}`:''}`,ok?'ok':'error')
  // raw 为接口返回的 JSON 原数据（未过滤），albums 由同一份原数据提取，表格与原数据必然一致
- return{ok,code:data?data.code:null,albums,raw:data,rawText}}
+ return{ok,code:data?data.code:null,message:data?(data.message||data.msg||''):'' ,albums,raw:data,rawText}}
 async function listAlbums(){const r=await fetchAlbums();if(r.ok)saveSession();return r}
 async function checkSession(){
- if(!uin||!(cookies.p_skey||cookies.skey)){trace('已保存 cookie','无有效已保存 cookie，需要扫码登录','warn')
-  return{ok:false,trace:[...loginTrace]}}
- trace('已保存 cookie',cookieNamesText(),'cookie')
+ if(!uin||!(cookies.p_skey||cookies.skey)){trace('登录状态','未登录','info')
+  return{ok:false,expired:false,uin:'',accounts:listAccounts(),trace:[...loginTrace]}}
+ trace('选择账号',`已选择已登录账号 QQ号 ${uin}，正在验证保存的登录是否还有效（${sessionFile()}）：`+cookieNamesText(),'cookie')
  try{const r=await fetchAlbums()
   if(r.ok){saveSession();ensureLogFile();return{ok:true,uin,albums:r.albums,raw:r.raw,rawText:r.rawText,trace:[...loginTrace]}}
- }catch(e){trace('验证失败',String(e&&e.message||e),'error')}
- trace('已保存 cookie','已失效，需要重新扫码','warn')
- return{ok:false,trace:[...loginTrace]}} // cookie 已失效：调用方走扫码；不主动删，扫码登录开始时才清
+  // 只有接口明确报未登录（code -3000 等）才算 cookie 过期：提示重新扫码，
+  // 扫码成功后覆盖更新会话文件；文件本身不删。其它 code/网络失败不误报过期。
+  const expired=r.code===-3000||/未登录|登录.*(过期|失效)|请.*登录/.test(String(r.message||''))
+  if(expired){trace('登录过期',`QQ号 ${uin} 的登录已过期，请重新扫码登录该账号（扫码成功后自动更新列表中该账号）`,'warn')
+   return{ok:false,expired:true,uin,accounts:listAccounts(),trace:[...loginTrace]}}
+  trace('验证失败',`相册接口返回 code=${r.code}${r.message?'，'+r.message:''}，不判定为过期，保存的登录信息保留`,'error')
+ }catch(e){trace('验证失败',String(e&&e.message||e)+'（网络/请求失败，不判定为过期，保存的登录信息保留）','error')}
+ trace('登录状态','未登录','warn')
+ return{ok:false,expired:false,uin,accounts:listAccounts(),trace:[...loginTrace]}}
+async function selectAccount(_e,targetUin){loginGen++;loginTrace=[]
+ const target=normalizeUin(targetUin),a=savedAccounts.find(x=>x.uin===target)
+ if(!a){trace('选择账号',`已登录账号列表里没有 QQ号 ${target||'（空）'}，请扫码登录`,'warn')
+  return{ok:false,expired:false,uin:target,accounts:listAccounts(),trace:[...loginTrace]}}
+ applyAccount(a);currentUin=a.uin
+ const r=await checkSession() // 验证有效直接进相册；过期提示重新扫码，账号保留在列表
+ return{...r,accounts:listAccounts()}}
 async function logout(_e,failed){loginGen++
- const logFile=await writeLogoutLog(failed) // 先把本次登录全部信息追加进 .log，再清会话
- clearSession();loginTrace=[];return{ok:true,logFile}}
+ const logFile=await writeLogoutLog(failed) // 追加日志（日志保留不删）
+ clearRuntimeSession() // 只退当前界面登录态；账号列表保留，下次点选免扫码进入（用户明确要求）
+ loginTrace=[];return{ok:true,logFile,sessionKept:true,accounts:listAccounts()}}
 const sanitize=s=>String(s??'').replace(/[\\/:*?"<>|]/g,'_').trim() // 同 Python sanitize
 function downloadOne(url,file){return new Promise(resolve=>{
  // 同 Python qzone.py download_one：http/https 都下、跟随重定向、超时120秒、
@@ -381,6 +429,8 @@ ipcMain.handle('qzone:login',login)
 ipcMain.handle('qzone:cancel-login',()=>{loginGen++}) // 代次失效：旧轮询下一次检查即退出，重新登录不受旧循环干扰
 ipcMain.handle('qzone:albums',listAlbums)
 ipcMain.handle('qzone:session',checkSession)
+ipcMain.handle('qzone:accounts',()=>listAccounts()) // 只给 QQ 号/更新时间，cookie 真值不出主进程
+ipcMain.handle('qzone:select-account',selectAccount)
 ipcMain.handle('qzone:logout',logout)
 ipcMain.handle('qzone:choose-dir',async()=>{const r=await dialog.showOpenDialog(win,{properties:['openDirectory']});return r.canceled?'':r.filePaths[0]})
 ipcMain.handle('qzone:download',(_e,a)=>downloadAlbums(a))
@@ -398,3 +448,18 @@ ipcMain.handle('qzone:redownload',async(_e,{failed,concurrency})=>{
 ipcMain.handle('qzone:export-failed',async(_e,failed)=>{
  const r=await dialog.showSaveDialog(win,{defaultPath:'失败图片地址.txt'});if(r.canceled)return''
  fs.writeFileSync(r.filePath,failed.map(f=>`相册：${f.album}\n路径：${f.path}\n原因：${f.reason}\n地址：${f.url}\n`).join('\n'));return r.filePath})
+// 全局致命错误日志（2026-12-21）：现有 .log 是按 QQ 号、退出登录才写的，登录前/渲染崩了没处落。
+// 渲染层 src/main.js 捕获 window error/unhandledrejection/Vue errorHandler/mount 异常后弹框，
+// 并经此 IPC 追加写 userData/logs/client-error.log（append-only，不覆盖）。业务错误不走这里。
+// 主进程+preload 改动：需重新打包一次后写 log 才生效；打包前新界面热更新后只弹框、不写 log。
+ipcMain.handle('qzone:client-error',(_e,p)=>{
+ try{
+  const clip=(v,n)=>String(v??'').slice(0,n)
+  const file=path.join(logDir(),'client-error.log')
+  fs.mkdirSync(path.dirname(file),{recursive:true})
+  const lines=[`[${clip(p?.time,40)||new Date().toISOString()}] [${clip(p?.source,60)||'unknown'}] ${clip(p?.message,2000)}`]
+  if(p?.stack)lines.push(clip(p.stack,8000))
+  if(p?.url)lines.push(`url: ${clip(p.url,500)}`)
+  fs.appendFileSync(file,lines.join('\n')+'\n',{encoding:'utf8',mode:0o600});try{fs.chmodSync(file,0o600)}catch{} // 只追加不删
+  return{ok:true,file}
+ }catch(e){return{ok:false,reason:String(e&&e.message||e)}}})

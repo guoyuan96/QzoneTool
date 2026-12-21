@@ -62,3 +62,32 @@
 ## 2026-12-21 版本号/检查更新/DMG
 - 此前有版本号但界面不显示、无检查更新、DMG 产物名不带版本且无发布配置。现界面显示 v1.0.0，手动检查更新查 `guoyuan96/QzoneDownloader` Releases（私有/无 Release 时 404 如实提示），DMG 配置补齐。单测补版本号比对与 404/新版/最新版判定（假 fetch）。
 - 2026-12-21 改名 QzoneTool（不是 QzoneDownloader）：文件夹/仓库/热更新路径/检查更新同步改名，旧名仅保留在本日志历史条目中；appId 不改。主进程路径改动需打包一次。
+
+## 2026-12-21 启动自检/渲染测试 + 全局错误弹框
+- 问题：界面白屏/启动期 JS 致命错误此前无声无息（无弹框、无日志），打包前也没有真渲染验证，`npm test` 只测纯函数、测不出白屏。
+- 渲染测试 `scripts/render-check.cjs`（`npm run test:render`，先 `npm run build`）：双模式单文件——node 下是启动器（Linux 无 DISPLAY 自动套 `xvfb-run -a`，Mac/Windows 直接拉 Electron、无需 xvfb；`ELECTRON_BIN` 可覆盖二进制路径），Electron 下是自检本体：`show:false`+`backgroundThrottling:false` 真加载 `renderer-dist/index.html`，临时 preload 桩掉 `window.api`（不登录不联网，session 返回未登录），收集 console error，断言 DOM 含「第一步：扫码登录/第二步：选择相册/开始扫码登录/登录信息」、#app 非空、无全局错误弹框；白屏/缺标记/console error/错误弹框 exit 1，超时/加载失败 exit 2。
+- 全局错误弹框 `src/main.js`：入口 try/catch mount + `window error` + `unhandledrejection` + Vue `errorHandler`，致命错误 DOM 弹框（#qzone-global-error，textContent 渲染防注入、同错误只弹一次）显示来源/原因/堆栈，并经新增 `qzone:client-error` IPC（preload `api.clientError`）追加写 `userData/logs/client-error.log`（append-only、字段截断）。现有 .log 是按 QQ 号退出登录才写的、登录前崩了没处落，故新开 client-error.log。业务错误（登录/下载失败等）仍走 App.vue 状态行/原弹框，不进全局弹框。
+- 打包注意：`main.js`/`preload.js` 改动需重新打包一次，client-error 写 log 才生效；打包前新界面经热更新先到时只弹框、不写 log（`window.api?.clientError?.()` 兜底不报错）。`scripts/` 不进 `build.files`，不影响包体积。
+- 验证：`npm test` 7/7；`npm run build` 通过（js 88.70 kB）；`npm run test:render` PASS（标记齐全、console error 0、无错误弹框；VM 里本工程 electron dist 未装全，用同版本 33.4.11 的 proxy-app 二进制经 ELECTRON_BIN 实跑，Mac 上 npm install 后默认路径即可）；反向注入启动 throw 后自检 FAIL exit 1 且错误弹框真出现，恢复构建后 PASS；假 Electron 驱动真 main.js 调 client-error handler 两次，client-error.log 追加两条不覆盖。未验证：Mac 真机打包后弹框与写 log（需打包实测）。
+
+## 2026-12-21 打开提示已保存 cookie / 二维码模糊
+- 现象：打开 App 登录信息显示「已保存 cookie / 无有效已保存 cookie，需要扫码登录」，用户不知道保存了什么、谁保存的；扫码二维码模糊失真。
+- 根源：cookie 是扫码成功后 saveSession() 写入本机 userData/qzone-session.json 免重复扫码，但 checkSession 文案只说「已保存 cookie」不解释来源/位置/删除方式，没保存过也这么说，误导。二维码是腾讯 ptqrshow 返回 PNG 原图，App.vue 写死 width=280 放大显示，插值模糊。
+- 修复：文案分清没保存过/有保存（带路径）/已过期/已保存（退出登录删除）；二维码去掉 280 拉伸，按原始尺寸 + pixelated 显示，主进程记录 PNG 原始宽高。界面热更新，主进程文案需打包一次。
+
+## 2026-12-21 登录状态重复两行 + 冗长提示
+- 现象：打开 App，登录信息同时间出现两行相同的「登录状态 本地没有保存过登录信息…请点击开始扫码登录…」，且文案太长。
+- 根源：checkSession 的 trace 一边经 login:trace 实时推送，一边随 session 返回值兜底；渲染层先收到返回值时监听事件还没到，兜底先推一条，实时事件随后又推同一条，无去重故重复。
+- 修复：pushTrace 对相邻同 time/label/text/kind 的同条记录去重；没保存过/已过期时主进程只记「登录状态 未登录」，界面状态行与空框也只显示「未登录」，删冗长提示。界面热更新，主进程需打包一次。
+- 2026-12-21 数据目录统一：`~/Library/Application Support/QzoneTool/`（session/日志索引/logs），旧 `qzone-tool` 一次性迁移（session 保持0600），旧目录保留。主进程改动需打包。
+
+## 2026-12-21 原型图「权限600退出即删」易误读
+- 现象：原型图一句话把 session 与日志挤在一起，用户以为下载日志也权限600、退出即删。
+- 核对代码：`clearSession()` 只 `unlinkSync(sessionFile())`；日志 `appendFileSync` 只追加，无任何删 .log 代码。原型图表述误导，非代码误删。
+- 修复：原型图/README 分开写清；session 写入后补 chmod 0600（writeFileSync mode 对已存在文件不生效）；日志追加时 mode 0600+chmod。单测新增回归。主进程改动需打包，未真机验证。
+
+## 2026-12-21 已登录账号列表 + 扫码并存、会话退出保留（用户明确要求）
+- 需求：不想让 QQ 登录会话退出即删；界面必须展示已登录 QQ 账号（扫码的、免扫码读的都要明确是哪个 QQ）；已登录账号做成列表，点选直接进入相册列表；保留扫码登录入口新增账号，两者并存。
+- 根源：旧 `clearSession()` 在退出登录、扫码开始、扫码验证失败时都 `unlinkSync(sessionFile())`；且只存单账号、打开自动复用，界面除一行 QQ 号外无账号列表，点扫码还会被免扫码复用挡住、加不了新账号。
+- 修复：`qzone-session.json` 改多账号 `{currentUin,accounts:[{uin,cookies,updatedAt}]}`（兼容旧单账号，权限600，界面只拿 QQ 号/时间）；`clearRuntimeSession()` 只清内存、永不删文件，退出/关 App 保留全部账号。登录页账号列表点「进入相册」验证有效免扫码进相册，过期（接口明确未登录 code -3000 等）提示「QQ xxx 登录已过期，请重新扫码」并在列表标已过期，网络失败不误报；扫码入口保留且真扫码，成功加入/更新列表。顶部徽标+登录页明示当前已登录 QQ。原型图/README 同步去掉「退出即删/退出删除」（历史条目保留，本条为现行规则）。
+- 验证：见本次单测/构建/渲染结果。主进程/preload 改动需打包一次生效，未真机验证（多账号点选、过期提示、退出重开列表需真机实测）。

@@ -32,3 +32,24 @@ npm run pack   # electron-builder 出 dmg / nsis exe，未签名会被系统拦�
 - 发版流程：改代码 → `npm test` 全过 → 升版本号 → 打包真机验证 → 推 GitHub → 打 tag 发 Release 并上传 DMG。
 
 - 2026-12-21 改名：桌面源码文件夹 `qzone-downloader` → `QzoneTool`，GitHub 仓库 `QzoneDownloader` → `QzoneTool`；热更新路径、检查更新仓库名、package name 同步。appId 不变。打包：`cd ~/Desktop/QzoneTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/`（先 Cmd+Q）。
+
+## 启动自检 / 渲染测试 + 全局错误弹框（2026-12-21）
+- `npm run build && npm run test:render`：无头 Electron 真加载 `renderer-dist/index.html`（隐藏窗口、桩掉 `window.api` 不登录不联网），断言 DOM 含扫码登录/选择相册等关键文字、无 console error、无全局错误弹框；白屏或致命错误 exit 非 0。跨平台：Linux 无显示器自动套 xvfb-run，Mac 直接跑、无需 xvfb。发版/打包前建议 test + build + test:render 三连全过再打包。
+- 全局错误弹框：启动/渲染期致命错误（window error、未处理 Promise 拒绝、Vue 渲染错误、mount 异常）会弹框显示原因，并追加写 `userData/logs/client-error.log`；登录/下载等业务错误仍走界面状态行和原弹框。写 log 依赖主进程 `qzone:client-error` IPC，需重新打包一次后生效（打包前热更新的新界面只弹框不写 log）。
+
+## 2026-12-21 登录信息文案 + 二维码清晰度
+- 保存的是什么：扫码登录成功后，主进程把 QQ 号和登录 cookie（uin/p_skey 等）保存在本机 `userData/qzone-session.json`（权限 600），下次打开在已登录账号列表点选、验证有效就免扫码进相册；点「退出登录」/关 App 都不删除。界面/日志只显示 cookie 名称和长度，真值不显示。
+- 文案：没保存过/已过期，登录状态只显示「未登录」；有保存显示保存路径并验证。不再出现「无有效已保存 cookie」或冗长提示。主进程文案需重新打包一次生效，界面文案热更新。
+- 二维码：腾讯 ptqrshow 返回的 PNG 原图（不是本 App 生成的），原始尺寸较小。此前界面硬拉到 280px 放大插值变糊；现按原始尺寸显示（width/height auto）+ `image-rendering:pixelated`，登录信息框会记录腾讯返回的原始宽高。
+
+## 2026-12-21 登录状态只显示未登录
+- 打开 App 未登录时，状态行和登录信息只显示「未登录」，删冗长提示；同一条登录信息实时推送与恢复兜底重复到达时去重，只显示一行。界面热更新，主进程文案需打包一次。
+- 2026-12-21 数据目录统一：`~/Library/Application Support/QzoneTool/`（session/日志索引/logs），旧 `qzone-tool` 一次性迁移（session 保持0600），旧目录保留。主进程改动需打包。
+
+## 2026-12-21 已登录账号列表 + 扫码并存、退出保留（用户明确要求，取代此前「退出删除」）
+- 登录页展示**已登录账号列表**（QQ 号 + 上次登录时间），点「进入相册」验证有效就免扫码直接进相册列表；顶部和登录页都显示当前已登录 QQ 号，扫码登的哪个、免扫码读的哪个都明确展示，不会不知道登的谁。
+- **扫码登录入口保留**，与账号列表并存：点「开始扫码登录」真扫码（扫哪个 QQ 登哪个），成功后加入/更新已登录账号列表；过期账号重新扫码即更新该账号。
+- 账号存 `qzone-session.json`（`{currentUin,accounts:[{uin,cookies,updatedAt}]}`，兼容旧单账号格式），权限 **600**（只有本机当前用户能读写，防其他账号读走 cookie 真值）；界面只拿到 QQ 号/时间，cookie 真值不出主进程。**点「退出登录」和关 App 都不删除**，退出只清当前界面登录态并往日志追加一段。
+- 只有某账号 cookie 过期、相册接口明确报未登录（code -3000 等）时才提示「QQ xxx 登录已过期，请重新扫码」，账号仍留在列表并标已过期；网络/其它接口失败不误报过期。
+- 日志**不退出删**：`logs/QQ号_时间戳.log` 和 `client-error.log` 只追加、永不自动删；日志也设 600（含 QQ 号/IP/相册数据，cookie 已脱敏）。日志索引 `qzone-log-index.json` 也是 600、退出不删。
+- 主进程/preload 改动，需打包一次生效；界面热更新（旧包无账号接口时列表为空、扫码照常）。

@@ -10,6 +10,7 @@
     "build": "vite build",
     "pack": "vite build && electron-builder",
     "test": "node --test tests/*.test.mjs",
+    "test:render": "node scripts/render-check.cjs",
     "dist": "vite build && electron-builder --publish always"
   },
   "devDependencies": {
