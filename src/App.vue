@@ -166,12 +166,13 @@ const rawJsonHtml=computed(()=>{
 const logClass=line=>/失败 0 张/.test(line)?'c-ok':/失败 [1-9]/.test(line)?'c-warn':''
 const needLogin=()=>{if(!uin.value){modal.value='请先扫码登录。';return true}return false}
 // 关闭原因分清：timeout 超时自动关 / manual 手动关 / success 验证成功关 / failed 验证失败留窗
+function cancelLoginSafe(){try{const p=window.api?.cancelLogin?.();if(p&&typeof p.catch==='function')p.catch(()=>{})}catch{}}
 function timeoutQr(seq){if(seq!==loginSeq||qrPhase.value==='verifying')return // 验证中绝不超时关窗
   const scanned=qrPhase.value==='scanned'
   loginSeq++;clearQrTimer();qrRemain.value=0;qrOpen.value=false;logging.value=false;qrPhase.value='waiting'
   loginStatus.value=scanned?'扫码后未在手机确认，超时已关闭，请重新点击登录'
     :'扫码超时，本次已失效，请重新点击登录';loginColor.value='red'
-  window.api.cancelLogin()}
+  cancelLoginSafe()}
 function startQrTimer(seq,sec){clearQrTimer();const endAt=Date.now()+sec*1000;qrRemain.value=sec
   qrTimer=setInterval(()=>{if(seq!==loginSeq){clearQrTimer();return}
     const remain=Math.ceil((endAt-Date.now())/1000);qrRemain.value=Math.max(0,remain)
@@ -201,13 +202,17 @@ async function selectAccount(target){if(selecting.value||logging.value)return
     else{uin.value='';loginStatus.value=`QQ ${target} 进入失败，请重试或重新扫码`;loginColor.value='red'}
   }catch{uin.value='';loginStatus.value=`QQ ${target} 进入失败，请重试或重新扫码`;loginColor.value='red'}
   selecting.value=''}
-async function doLogout(){const r=await window.api.logout(JSON.parse(JSON.stringify(failed.value)))
-  loginTrace.value=[]
-  uin.value='';albums.value=[];rawAlbums.value=[];rawJsonText.value=''
-  checked.value=[];allChecked.value=false;page.value=0;failed.value=[]
-  if(r?.accounts)accounts.value=r.accounts;else await loadAccounts()
-  loginStatus.value=r?.logFile?`已退出登录（账号保留在列表，点选免扫码进入），日志已追加到：${r.logFile}`:'已退出登录（账号保留在列表，点选免扫码进入）'
-  loginColor.value='gray';tab.value=0}
+async function doLogout(){
+  try{
+    const r=await window.api.logout(JSON.parse(JSON.stringify(failed.value)))
+    loginTrace.value=[]
+    uin.value='';albums.value=[];rawAlbums.value=[];rawJsonText.value=''
+    checked.value=[];allChecked.value=false;page.value=0;failed.value=[]
+    if(r?.accounts)accounts.value=r.accounts;else await loadAccounts()
+    loginStatus.value=r?.logFile?`已退出登录（账号保留在列表，点选免扫码进入），日志已追加到：${r.logFile}`:'已退出登录（账号保留在列表，点选免扫码进入）'
+    loginColor.value='gray';tab.value=0
+  }catch(e){modal.value=`退出登录失败：${e?.message||e}`}
+}
 async function doLogin(){if(logging.value)return
   loginTrace.value=[] // 每次登录重新记，旧过程不混进来；点扫码就是扫码（免扫码走账号列表点选）
   saveQrCountdown();const sec=qrCountdownSec.value,seq=++loginSeq
@@ -235,14 +240,14 @@ async function doLogin(){if(logging.value)return
 function closeQr(){if(qrPhase.value==='verifying')return // 验证中禁手动关，等 cookie 验证完
   loginSeq++;clearQrTimer();qrOpen.value=false;logging.value=false;qrPhase.value='waiting'
   loginStatus.value='已手动关闭登录窗口，请重新点击登录';loginColor.value='red'
-  window.api.cancelLogin()}
+  cancelLoginSafe()}
 function toggleAll(){if(needLogin()){allChecked.value=false;return}
   checked.value=albums.value.map(()=>allChecked.value)}
 function deleteAlbum(idx){const a=albums.value[idx]
   if(!confirm(`将从列表中移除「${a.name}」。\n确认？`))return
   albums.value.splice(idx,1);checked.value.splice(idx,1);rawAlbums.value=rawAlbums.value.filter(x=>x.id!==a.id)
   progressText.value=`已删除「${a.name}」`}
-async function chooseDir(){const d=await window.api.chooseDir();if(d)saveDir.value=d}
+async function chooseDir(){try{const d=await window.api.chooseDir();if(d)saveDir.value=d}catch(e){modal.value=`选择保存目录失败：${e?.message||e}`}}
 async function runDownload(list){
   if(needLogin())return
   if(!saveDir.value)await chooseDir();if(!saveDir.value)return
@@ -253,21 +258,33 @@ async function runDownload(list){
     progressText.value=failed.value.length?`下载完成，失败 ${failed.value.length} 张，已切换到失败项页查看。`
       :`全部下载完成，校验通过！保存目录：${saveDir.value}/QQ空间_${uin.value}`
     if(failed.value.length)tab.value=3
-  }catch(e){modal.value='下载失败：'+e.message}
-  downloading.value=false}
+  }catch(e){modal.value='下载失败：'+(e?.message||e)}
+  finally{downloading.value=false}}
 function doDownload(){if(needLogin())return
   const list=albums.value.filter((a,i)=>checked.value[i])
   if(!list.length)modal.value='请至少勾选一个相册。';else runDownload(list)}
 function downloadOneAlbum(idx){if(needLogin())return;checked.value[idx]=true;runDownload([albums.value[idx]])}
 async function redownload(){if(needLogin())return;tab.value=2;downloading.value=true
   const total=failed.value.length
-  const r=await window.api.redownload({failed:JSON.parse(JSON.stringify(failed.value)),concurrency:concurrency.value})
-  failed.value=r.failed;downloading.value=false
-  if(!r.failed.length){progressText.value='失败项已全部重下成功！';modal.value=`全部 ${total} 张失败照片已重新下载成功。`}
-  else{progressText.value=`重下完成，仍有 ${r.failed.length} 张失败`;tab.value=3
-    modal.value=`本次重下成功 ${r.ok} 张，仍有 ${r.failed.length} 张失败，明细在「失败项」页。其中「接口未返回原图地址」的照片没有原图可下，请按列表里的相册和文件名去 QQ 空间核对。`}}
-async function exportFailed(){const p=await window.api.exportFailed(JSON.parse(JSON.stringify(failed.value)));if(p)modal.value='失败地址已导出到：\n'+p}
-onUnmounted(()=>{loginSeq++;clearQrTimer();if(logging.value)window.api.cancelLogin()})
+  try{
+    const r=await window.api.redownload({failed:JSON.parse(JSON.stringify(failed.value)),concurrency:concurrency.value})
+    failed.value=r.failed
+    if(!r.failed.length){progressText.value='失败项已全部重下成功！';modal.value=`全部 ${total} 张失败照片已重新下载成功。`}
+    else{progressText.value=`重下完成，仍有 ${r.failed.length} 张失败`;tab.value=3
+      modal.value=`本次重下成功 ${r.ok} 张，仍有 ${r.failed.length} 张失败，明细在「失败项」页。其中「接口未返回原图地址」的照片没有原图可下，请按列表里的相册和文件名去 QQ 空间核对。`}
+  }catch(e){modal.value=`重新下载失败：${e?.message||e}`}
+  finally{downloading.value=false}}
+async function exportFailed(){
+  try{
+    const r=await window.api.exportFailed(JSON.parse(JSON.stringify(failed.value)))
+    if(r?.canceled)return
+    if(r&&typeof r==='object'){
+      if(r.ok&&r.path)modal.value='失败地址已导出到：\n'+r.path
+      else if(r.error)modal.value=r.error
+    }else if(r)modal.value='失败地址已导出到：\n'+r // 兼容旧主进程返回路径字符串
+  }catch(e){modal.value=`导出失败地址失败：${e?.message||e}`}
+}
+onUnmounted(()=>{loginSeq++;clearQrTimer();if(logging.value)cancelLoginSafe()})
 onMounted(async()=>{
   window.api.on('login:trace',pushTrace) // 先挂监听再验 cookie，启动复用的登录信息也进框
   window.api.on('login:qr',v=>{if(qrOpen.value)qr.value=v})

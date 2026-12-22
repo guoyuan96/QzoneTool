@@ -2,7 +2,7 @@
 // 二维码直连 ptqrshow/ptqrlogin；相册 fcg_list_album_v3；照片 cgi_list_photo 分页30；
 // 下载流式写盘+.part断点续传(Range)+重试3次+本地已有跳过+失败带原因。恒定内存：分页处理不囤全量。
 const {app,BrowserWindow,ipcMain,dialog,net,session}=require('electron')
-const path=require('path'),fs=require('fs'),https=require('https'),http=require('http'),os=require('os')
+const path=require('path'),fs=require('fs'),https=require('https'),http=require('http'),os=require('os'),crypto=require('crypto')
 let win,cookies={},uin='',loginGen=0
 // 数据目录统一（2026-12-21）：Application Support/QzoneTool/。旧默认 userData=qzone-tool
 // （package name）是改名前残留；一次性迁移 session/日志索引/logs，旧目录保留备份，marker 防复活。
@@ -31,13 +31,15 @@ const UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KH
 const extDist=process.env.QZONE_RENDERER||path.join(os.homedir(),'Desktop','QzoneTool','renderer-dist','index.html')
 const distFile=path.join(__dirname,'renderer-dist','index.html')
 const mtime=f=>{try{return fs.statSync(f).mtimeMs}catch{return 0}}
+// 内容哈希判变（与摄像头/DJI 一致）：touch 改 mtime 不触发整页重载，只有 index.html 内容真变才刷新
+const hotSigOf=f=>{try{return crypto.createHash('sha1').update(fs.readFileSync(f)).digest('hex')}catch{return ''}}
 function startHotReload(){
- let hotSig=mtime(extDist)+':'+(()=>{try{return fs.statSync(extDist).size}catch{return 0}})(),hotTimer=null
- const checkHot=()=>{ // 同步工具常是整文件替换，fs.watch 易丢事件，2 秒轮询 mtime+size 兜底
-  const sig=mtime(extDist)+':'+(()=>{try{return fs.statSync(extDist).size}catch{return 0}})()
-  if(sig===hotSig||!fs.existsSync(extDist))return
+ let hotSig=hotSigOf(extDist),hotTimer=null
+ const checkHot=()=>{ // 同步工具常是整文件替换，fs.watch 易丢事件，2 秒轮询内容哈希兜底
+  const sig=hotSigOf(extDist)
+  if(!sig||sig===hotSig)return
   hotSig=sig;clearTimeout(hotTimer)
-  hotTimer=setTimeout(()=>{if(win&&!win.isDestroyed())win.loadFile(extDist)},600)} // 等 assets 同步完再刷，避免刷到一半白屏
+  hotTimer=setTimeout(()=>{if(win&&!win.isDestroyed())win.loadFile(extDist).catch(()=>{})},600)} // 等 assets 同步完再刷，避免刷到一半白屏
  try{fs.watch(path.dirname(extDist),checkHot)}catch{}
  setInterval(checkHot,2000).unref?.()}
 let quitting=false
@@ -45,8 +47,10 @@ function createWindow(){if(win&&!win.isDestroyed()){if(win.isMinimized())win.res
  const w=new BrowserWindow({width:880,height:640,backgroundColor:'#f0f0f0',
  webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false}})
  win=w;w.on('closed',()=>{if(win===w)win=null})
- const curDist=(fs.existsSync(extDist)&&mtime(extDist)>=mtime(distFile))?extDist:distFile
- w.loadFile(curDist);return w}
+ // 桌面热更新界面只要存在就优先加载；不按 mtime 和包内界面比新旧——打包后包内副本
+ // mtime 更新，会把桌面界面判成旧的导致热更新失效。桌面入口缺失/损坏时退回包内界面。
+ const curDist=fs.existsSync(extDist)?extDist:distFile
+ w.loadFile(curDist).catch(()=>{if(curDist!==distFile)w.loadFile(distFile).catch(()=>{})});return w}
 // QQ 号 cookie 是 o+十位补零（如 o0123456789），去掉 o 和前导零才是真实号码（九位就九位，不补零）
 const normalizeUin=v=>String(v||'').trim().replace(/^o/i,'').replace(/^0+(?=\d)/,'')
 const sessionFile=()=>path.join(dataDir(),'qzone-session.json')
@@ -397,7 +401,7 @@ function downloadOne(url,file){return new Promise(resolve=>{
  tryOnce()})}
 async function downloadAlbums({albums,saveDir,concurrency}){
  concurrency=Math.min(32,Math.max(1,Math.round(Number(concurrency))||12))
- const failed=[];let doneAll=0,totalAll=albums.reduce((s,a)=>s+a.total,0)
+ const failed=[];let doneAll=0,totalAll=albums.reduce((s,a)=>s+(Number(a.total)||0),0)
  for(const album of albums){
   const dir=path.join(saveDir,`QQ空间_${uin}`,sanitize(album.name)||'未命名');fs.mkdirSync(dir,{recursive:true})
   let ok=0,skip=0,fail=0,seq=0
@@ -446,8 +450,12 @@ ipcMain.handle('qzone:redownload',async(_e,{failed,concurrency})=>{
    if(r.status==='ok')ok++;else if(r.status==='skip')skip++;else still.push({...f,reason:r.reason})}))
  lastFailed=still;return{ok,skip,failed:still}})
 ipcMain.handle('qzone:export-failed',async(_e,failed)=>{
- const r=await dialog.showSaveDialog(win,{defaultPath:'失败图片地址.txt'});if(r.canceled)return''
- fs.writeFileSync(r.filePath,failed.map(f=>`相册：${f.album}\n路径：${f.path}\n原因：${f.reason}\n地址：${f.url}\n`).join('\n'));return r.filePath})
+ try{
+  const list=Array.isArray(failed)?failed:[]
+  const r=await dialog.showSaveDialog(win,{defaultPath:'失败图片地址.txt'});if(r.canceled)return{ok:false,canceled:true,path:''}
+  fs.writeFileSync(r.filePath,list.map(f=>`相册：${f.album}\n路径：${f.path}\n原因：${f.reason}\n地址：${f.url}\n`).join('\n'))
+  return{ok:true,path:r.filePath}
+ }catch(e){return{ok:false,path:'',error:`导出失败地址失败：${String(e&&e.message||e)}`}}})
 // 全局致命错误日志（2026-12-21）：现有 .log 是按 QQ 号、退出登录才写的，登录前/渲染崩了没处落。
 // 渲染层 src/main.js 捕获 window error/unhandledrejection/Vue errorHandler/mount 异常后弹框，
 // 并经此 IPC 追加写 userData/logs/client-error.log（append-only，不覆盖）。业务错误不走这里。
@@ -457,6 +465,7 @@ ipcMain.handle('qzone:client-error',(_e,p)=>{
   const clip=(v,n)=>String(v??'').slice(0,n)
   const file=path.join(logDir(),'client-error.log')
   fs.mkdirSync(path.dirname(file),{recursive:true})
+  try{if(fs.statSync(file).size>2*1024*1024)fs.renameSync(file,file+'.old')}catch{} // 超 2MB 轮转，防无限增长
   const lines=[`[${clip(p?.time,40)||new Date().toISOString()}] [${clip(p?.source,60)||'unknown'}] ${clip(p?.message,2000)}`]
   if(p?.stack)lines.push(clip(p.stack,8000))
   if(p?.url)lines.push(`url: ${clip(p.url,500)}`)

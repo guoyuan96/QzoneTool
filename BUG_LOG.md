@@ -91,3 +91,12 @@
 - 根源：旧 `clearSession()` 在退出登录、扫码开始、扫码验证失败时都 `unlinkSync(sessionFile())`；且只存单账号、打开自动复用，界面除一行 QQ 号外无账号列表，点扫码还会被免扫码复用挡住、加不了新账号。
 - 修复：`qzone-session.json` 改多账号 `{currentUin,accounts:[{uin,cookies,updatedAt}]}`（兼容旧单账号，权限600，界面只拿 QQ 号/时间）；`clearRuntimeSession()` 只清内存、永不删文件，退出/关 App 保留全部账号。登录页账号列表点「进入相册」验证有效免扫码进相册，过期（接口明确未登录 code -3000 等）提示「QQ xxx 登录已过期，请重新扫码」并在列表标已过期，网络失败不误报；扫码入口保留且真扫码，成功加入/更新列表。顶部徽标+登录页明示当前已登录 QQ。原型图/README 同步去掉「退出即删/退出删除」（历史条目保留，本条为现行规则）。
 - 验证：见本次单测/构建/渲染结果。主进程/preload 改动需打包一次生效，未真机验证（多账号点选、过期提示、退出重开列表需真机实测）。
+
+## 2026-12-22 全量代码扫描修复（#bug #内存泄漏 #错误提示 #优化）
+- 主进程：热更新选包由 `mtime(extDist)>=mtime(distFile)` 改为“桌面 renderer-dist 存在即优先，加载失败退回包内”，并按 index.html 内容 SHA-1 判变（此前打包后包内 mtime 更新会把桌面界面判旧，热更新失效）；`qzone:export-failed` 补 try/catch，返回 `{ok,path,error,canceled}`（写盘失败/取消有明确结果）；`client-error.log` 超 2MB 轮转；`downloadAlbums` 的 `totalAll` 用 `Number(a.total)||0` 防字符串拼接/NaN 进度。
+- 渲染层：`doLogout`/`redownload`/`exportFailed`/`chooseDir` 加 try/catch+finally（此前 IPC 失败时 `downloading` 永久为 true、错误走全局弹框；导出兼容新旧主进程返回）；`timeoutQr`/`closeQr`/`onUnmounted` 的 `cancelLogin` 统一走 `cancelLoginSafe` 不再产生未处理拒绝；`runDownload` 用 finally 复位 downloading。
+- 其他：`update-check` 网络失败/非 JSON/空数据友好中文提示。
+- 验证：`node --check`、单测 10/10、`vite build` 通过；主进程改动需重新打包生效。
+
+## 更新日志
+- 2026-12-22 代码扫描修复：热更新优先桌面源+内容哈希、导出失败返回结构化结果并提示、IPC 异常兜底与 downloading 复位、cancelLogin 拒绝兜底、日志轮转与友好错误提示。
